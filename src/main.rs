@@ -1,21 +1,27 @@
-//! TinyVox on a server: an audio file (any format ffmpeg reads: OGG/Opus, MP3, WAV, M4A, ...) in, its text out.
+//! TinyVox on a server: an audio or video file (OGG/Opus, WebM, M4A, MP4, MP3, WAV, FLAC, ...) in, its text out.
 //!
-//! `tinyvox-server serve`            HTTP on $PORT (8080): POST /transcribe (body: the file; ?lang=ru), GET /health
-//! `tinyvox-server transcribe <file> [lang]`   one file, JSON to stdout
+//! `tinyvox-server serve`            HTTP on $PORT (8080): POST /transcribe (body: the file; ?lang=ru, ?words=1 for word times), GET /health
+//! `tinyvox-server transcribe <file> [lang] [--words]`   one file, JSON to stdout
 //!
-//! Env: TINYVOX_MODELS (model names in order, comma- or space-separated; `all`: every other .tzf in the directory;
-//! the first answers requests without a language), TINYVOX_MODEL_DIR (the .tzf files and silero_vad.onnx),
-//! TINYVOX_THREADS, TINYVOX_TOKEN (if set, POST needs `Authorization: Bearer <token>`).
+//! Env: TINYVOX_MODELS (model names in order, comma- or space-separated; `all`: every other .tzf in the directory),
+//! TINYVOX_LANG (the language of requests without ?lang=, as the macOS app takes the system's; unset: the first
+//! model picks among its languages), TINYVOX_MODEL_DIR (the .tzf files and silero_vad.onnx), TINYVOX_THREADS,
+//! TINYVOX_TOKEN (if set, POST needs `Authorization: Bearer <token>`).
+
+mod audio;
 
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde_json::{Value, json};
 use tinyasr::{Files, Models, Transcription, Word};
+
+// mimalloc: musl's own malloc makes recognition 2-4x slower (and glibc's ~1.8x); with it the static musl binary is as
+// fast as any (3 min of speech: 3.7 s with mimalloc, 6.8 s glibc malloc, 12-18 s musl malloc; Docker on an M2 Max).
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const BEAM: usize = 4;
 const MAX_BODY: usize = 200 << 20;
@@ -37,8 +43,7 @@ fn load() -> Vec<Model> {
     let t = Instant::now();
     let dir = env("TINYVOX_MODEL_DIR", "/models");
     let dir = Path::new(&dir);
-    let read = |p: &Path| std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-    let vad = read(&dir.join("silero_vad.onnx"));
+    let vad = Mapped::open(&dir.join("silero_vad.onnx"));
     let mut names: Vec<String> = Vec::new();
     for n in env("TINYVOX_MODELS", "en-ru-uk").split([',', ' ']).filter(|n| !n.is_empty()) {
         if n == "all" {
@@ -62,7 +67,7 @@ fn load() -> Vec<Model> {
         .into_iter()
         .map(|name| {
             let path = dir.join(format!("{name}.tzf"));
-            let mut asr = Models::load(Files { asr: &read(&path), vad: &vad })
+            let mut asr = Models::load(Files { asr: Mapped::open(&path).bytes(), vad: vad.bytes() })
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             asr.set_threads(threads);
             let langs = asr.langs().into_iter().map(str::to_string).collect();
@@ -76,28 +81,32 @@ fn load() -> Vec<Model> {
     models
 }
 
-/// Any audio or video -> mono 16 kHz f32 through ffmpeg. The input goes through a temporary file, not a pipe: MP4 from
-/// phones keeps its index (`moov`) at the end, which ffmpeg cannot reach on a non-seekable input.
-fn decode(input: &[u8]) -> Result<Vec<f32>, String> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!("tinyvox-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-    std::fs::write(&path, input).map_err(|e| format!("{}: {e}", path.display()))?;
-    let out = Command::new("ffmpeg")
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(&path)
-        .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])
-        .stdin(Stdio::null())
-        .output();
-    let _ = std::fs::remove_file(&path);
-    let out = out.map_err(|e| format!("ffmpeg: {e}"))?;
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() {
-        return Err(format!("ffmpeg could not decode the audio: {}", err.trim()));
+/// A model file mapped read-only: `Models::load` copies what it keeps, with no second copy of the file in a buffer.
+struct Mapped {
+    p: *mut libc::c_void,
+    len: usize,
+}
+
+impl Mapped {
+    fn open(path: &Path) -> Mapped {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        assert!(len > 0, "{}: empty file", path.display());
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, f.as_raw_fd(), 0) };
+        assert!(p != libc::MAP_FAILED, "{}: {}", path.display(), std::io::Error::last_os_error());
+        Mapped { p, len }
     }
-    if out.stdout.is_empty() {
-        return Err(format!("no audio in the file{}", if err.trim().is_empty() { String::new() } else { format!(": {}", err.trim()) }));
+
+    fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.p.cast(), self.len) }
     }
-    Ok(out.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.p, self.len) };
+    }
 }
 
 /// The model and its languages to recognize in. No language: the first model, which picks among all of its own.
@@ -133,7 +142,7 @@ fn all_langs(models: &[Model]) -> Vec<&str> {
     all
 }
 
-fn transcribe(model: &Model, codes: &[&str], audio: &[f32]) -> Value {
+fn transcribe(model: &Model, codes: &[&str], audio: &[f32], with_words: bool) -> Value {
     let t = Instant::now();
     let mut tr = Transcription::new(&model.asr, audio, codes, BEAM);
     let duration = tr.duration();
@@ -149,27 +158,44 @@ fn transcribe(model: &Model, codes: &[&str], audio: &[f32]) -> Value {
         }
         text.push_str(&w.text);
     }
-    json!({
+    let mut v = json!({
         "text": text,
         "lang": tr.lang(),
         "model": model.name,
         "duration_s": duration,
         "recognize_s": took,
         "rtf": took / duration.max(1e-3) as f64,
-        "words": words.iter().map(|w| json!({"text": w.text, "start": w.start, "end": w.end})).collect::<Vec<_>>(),
-    })
+    });
+    if with_words {
+        v["words"] = words.iter().map(|w| json!({"text": w.text, "start": w.start, "end": w.end})).collect();
+    }
+    v
 }
 
 /// Route, decode, recognize (holding `busy`: one recognition at a time, it already uses every core).
-fn run(models: &[Model], busy: &Mutex<()>, input: &[u8], lang: Option<&str>) -> Result<Value, String> {
-    let (model, codes) = route(models, lang)?;
+fn run(models: &[Model], busy: &Mutex<()>, input: &[u8], lang: Option<&str>, with_words: bool) -> Result<Value, String> {
+    let (model, codes) = route(models, lang.filter(|l| !l.is_empty()).or(default_lang().as_deref()))?;
     let t = Instant::now();
-    let audio = decode(input)?;
+    let audio = audio::decode(input)?;
     let decoded = t.elapsed().as_secs_f64();
     let _busy = busy.lock().unwrap();
-    let mut v = transcribe(model, &codes, &audio);
+    let mut v = transcribe(model, &codes, &audio, with_words);
     v["decode_s"] = json!(decoded);
+    drop(audio);
+    // Give the pass's buffers back to the system now: mimalloc would keep them (after a 3-minute file on a 2-core
+    // VPS: ~95 MB instead of ~210). Purging during the pass instead (MIMALLOC_PURGE_DELAY=0) costs ~8% of the speed.
+    unsafe { mi_collect(true) };
     Ok(v)
+}
+
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
+/// TINYVOX_LANG: the language of requests that name none.
+fn default_lang() -> &'static Option<String> {
+    static LANG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LANG.get_or_init(|| std::env::var("TINYVOX_LANG").ok().filter(|l| !l.is_empty()))
 }
 
 fn serve(models: Vec<Model>) {
@@ -179,7 +205,7 @@ fn serve(models: Vec<Model>) {
         "ok": true,
         "langs": all_langs(&models),
         "models": models.iter().map(|m| (m.name.clone(), json!(m.langs))).collect::<serde_json::Map<_, _>>(),
-        "default": models[0].name,
+        "default_lang": default_lang(),
     });
     let server = tiny_http::Server::http(format!("0.0.0.0:{port}")).unwrap_or_else(|e| panic!("port {port}: {e}"));
     eprintln!("tinyvox-server: listening on :{port}{}", if token.is_some() { " (token required)" } else { "" });
@@ -219,7 +245,14 @@ fn handle(
                     return (401, json!({"error": "unauthorized"}));
                 }
             }
-            let lang = query.split('&').find_map(|kv| kv.strip_prefix("lang="));
+            let param = |k: &str| {
+                query.split('&').find_map(|kv| {
+                    let (key, v) = kv.split_once('=').unwrap_or((kv, ""));
+                    (key == k).then_some(v)
+                })
+            };
+            let lang = param("lang");
+            let with_words = param("words").is_some_and(|v| matches!(v, "" | "1" | "true"));
             let mut body = Vec::new();
             if let Err(e) = req.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut body) {
                 return (400, json!({"error": e.to_string()}));
@@ -227,7 +260,7 @@ fn handle(
             if body.is_empty() || body.len() > MAX_BODY {
                 return (400, json!({"error": "send the audio file as the request body (up to 200 MB)"}));
             }
-            match run(models, busy, &body, lang) {
+            match run(models, busy, &body, lang, with_words) {
                 Ok(v) => {
                     eprintln!("tinyvox-server: {:.1} s of audio in {:.2} s ({})", v["duration_s"], v["recognize_s"], v["lang"]);
                     (200, v)
@@ -241,12 +274,24 @@ fn handle(
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let check = |models: &[Model]| {
+        if let Some(l) = default_lang() {
+            route(models, Some(l)).unwrap_or_else(|e| panic!("TINYVOX_LANG: {e}"));
+        }
+    };
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        [] | ["serve"] => serve(load()),
-        ["transcribe", file, rest @ ..] => {
+        [] | ["serve"] => {
             let models = load();
+            check(&models);
+            serve(models)
+        }
+        ["transcribe", file, rest @ ..] => {
+            let with_words = rest.contains(&"--words");
+            let rest: Vec<&str> = rest.iter().copied().filter(|a| *a != "--words").collect();
+            let models = load();
+            check(&models);
             let input = std::fs::read(file).unwrap_or_else(|e| panic!("{file}: {e}"));
-            match run(&models, &Mutex::new(()), &input, rest.first().copied()) {
+            match run(&models, &Mutex::new(()), &input, rest.first().copied(), with_words) {
                 Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
                 Err(e) => {
                     eprintln!("{e}");
@@ -255,7 +300,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("usage: tinyvox-server [serve] | transcribe <file> [lang]");
+            eprintln!("usage: tinyvox-server [serve] | transcribe <file> [lang] [--words]");
             std::process::exit(2);
         }
     }

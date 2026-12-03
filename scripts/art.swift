@@ -140,8 +140,8 @@ func banner() -> Data {
               ("\"Your words come back as text\"", monoBold, white), (",", mono, gray)], x, panel.maxY - 122)
         line([(" \"lang\"", mono, gray), (": ", mono, gray), ("\"en\"", mono, white), (", ", mono, gray),
               ("\"model\"", mono, gray), (": ", mono, gray), ("\"en-ru-uk\"", mono, white), (", ", mono, gray),
-              ("\"rtf\"", mono, gray), (": ", mono, gray), ("0.03", mono, white), (", ", mono, gray),
-              ("\"words\"", mono, gray), (": ", mono, gray), ("[...]", mono, white), ("}", mono, gray)], x, panel.maxY - 164)
+              ("\"duration_s\"", mono, gray), (": ", mono, gray), ("2.9", mono, white), (", ", mono, gray),
+              ("\"rtf\"", mono, gray), (": ", mono, gray), ("0.04", mono, white), ("}", mono, gray)], x, panel.maxY - 164)
     }
 }
 
